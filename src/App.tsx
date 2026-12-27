@@ -25,6 +25,14 @@ export default function App() {
   const [activeScenarioId, setActiveScenarioId] = useState<string>('digital-arrest');
   const [incident, setIncident] = useState<Incident | null>(null);
   const [executionTimeMs, setExecutionTimeMs] = useState<number>(310);
+  const [externalAiAvailable, setExternalAiAvailable] = useState(false);
+  const [analysisError, setAnalysisError] = useState('');
+
+  useEffect(() => {
+    fetch('/health').then(r => r.ok ? r.json() : null)
+      .then(data => setExternalAiAvailable(data?.externalAiAvailable === true))
+      .catch(() => setExternalAiAvailable(false));
+  }, []);
 
   // Initialize with Case 1 (Digital Arrest Scam) for instant hackathon evaluation
   useEffect(() => {
@@ -32,6 +40,7 @@ export default function App() {
   }, []);
 
   const loadScenario = async (scenario: DemoScenario) => {
+    setAnalysisError('');
     setActiveScenarioId(scenario.id);
     setIsLoading(true);
 
@@ -66,10 +75,13 @@ export default function App() {
   const handleAnalyze = async (payload: {
     input: string;
     inputType: 'text' | 'screenshot' | 'transaction' | 'transcript' | 'voice';
-    imageBase64?: string;
+    useExternalAI: boolean;
   }) => {
     setIsLoading(true);
     setActiveScenarioId('');
+    setAnalysisError('');
+    setIncident(null);
+    setPanicMode(false);
 
     try {
       const response = await fetch('/api/analyze', {
@@ -78,7 +90,7 @@ export default function App() {
         body: JSON.stringify({
           input: payload.input,
           inputType: payload.inputType,
-          imageBase64: payload.imageBase64,
+          useExternalAI: payload.useExternalAI === true,
           language: currentLanguage
         })
       });
@@ -98,8 +110,10 @@ export default function App() {
           return;
         }
       }
-    } catch (err) {
-      console.error('Analysis error:', err);
+      const data = await response.json().catch(() => ({}));
+      setAnalysisError(typeof data.error === 'string' ? data.error : 'Analysis failed. Please retry with incident text.');
+    } catch {
+      setAnalysisError('Could not reach the analysis server. Please retry.');
     }
 
     setIsLoading(false);
@@ -218,6 +232,8 @@ export default function App() {
           currentLanguage={currentLanguage}
           onAnalyze={handleAnalyze}
           isLoading={isLoading}
+          externalAiAvailable={externalAiAvailable}
+          analysisError={analysisError}
         />
 
         {/* Main Incident Dashboard when an incident is active */}
@@ -229,7 +245,7 @@ export default function App() {
               executionTimeMs={executionTimeMs}
               scamCategory={incident.categoryName}
               urgencyLevel={incident.urgencyLevel}
-              entityCount={(incident.entities.phoneNumbers.length + incident.entities.upiIds.length + incident.entities.transactionIds.length) || 6}
+              entityCount={(incident.entities.phoneNumbers.length + incident.entities.upiIds.length + incident.entities.transactionIds.length)}
               actionCount={incident.actions.length}
             />
 
