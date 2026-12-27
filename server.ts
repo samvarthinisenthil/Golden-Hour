@@ -13,24 +13,19 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const app = express();
-const PORT = 3000;
+type Reasoner = (prompt: string) => Promise<string>;
+type ReasonerFactory = (apiKey: string) => Reasoner;
 
-app.use(express.json({ limit: '15mb' }));
-app.use(express.urlencoded({ extended: true, limit: '15mb' }));
-
-// Initialize GoogleGenAI SDK
-const apiKey = process.env.GEMINI_API_KEY;
-let ai: GoogleGenAI | null = null;
-if (apiKey) {
-  ai = new GoogleGenAI({
-    apiKey: apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+function createGeminiReasoner(apiKey: string): Reasoner {
+  const client = new GoogleGenAI({ apiKey });
+  return async (prompt) => {
+    const response = await client.models.generateContent({
+      model: 'gemini-3.8-flash',
+      contents: prompt,
+      config: { responseMimeType: 'application/json' },
+    });
+    return response.text || '{}';
+  };
 }
 
 // Credential Redactor (Security Rule: Never store/process real authentication secrets)
@@ -580,6 +575,20 @@ Instructions: Call 1930 immediately if money was transferred.`;
   };
 }
 
+// The API can be tested with a fake provider; no network or real API key needed.
+export function createApp(
+  env: NodeJS.ProcessEnv = process.env,
+  factory: ReasonerFactory = createGeminiReasoner
+) {
+const app = express();
+app.use(express.json({ limit: '15mb' }));
+app.use(express.urlencoded({ extended: true, limit: '15mb' }));
+
+const apiKey = env.GEMINI_API_KEY?.trim();
+const reasoner = env.GOLDENHOUR_ENABLE_EXTERNAL_AI === 'true' && apiKey
+  ? factory(apiKey)
+  : null;
+
 // Health Check
 app.get('/health', (_req: Request, res: Response) => {
   res.json({
@@ -588,6 +597,8 @@ app.get('/health', (_req: Request, res: Response) => {
     version: '1.0.0',
     timestamp: new Date().toISOString(),
     aiModelConfigured: Boolean(apiKey),
+    externalAiAvailable: Boolean(reasoner),
+    screenshotOcrAvailable: false,
   });
 });
 
@@ -597,52 +608,38 @@ app.post('/api/analyze', async (req: Request, res: Response) => {
   const trace: AgentTraceItem[] = [];
 
   try {
-    const { input, inputType = 'text', imageBase64, language = 'en' } = req.body;
-    const incidentId = `GH-${new Date().toISOString().slice(0,10).replace(/-/g,'')}-${Math.floor(1000 + Math.random() * 9000)}`;
-
-    let processedText = input || '';
-
-    // Step 1: Input Processor & OCR Tool
-    trace.push({
-      id: 'tr-1',
-      step: '1. Input Processor & Multimodal Parser',
-      toolUsed: imageBase64 ? 'Multimodal OCR Vision Tool' : 'Text Sanitizer & Normalizer',
-      status: 'completed',
-      message: imageBase64 ? 'Extracted text and visual indicators from uploaded screenshot' : 'Sanitized raw text and verified no secret credentials are leaked',
-      durationMs: 45
-    });
-
-    // If an image screenshot was uploaded and Gemini is available, run multimodal OCR
-    if (imageBase64 && ai) {
-      try {
-        const cleanBase64 = imageBase64.replace(/^data:image\/[a-z]+;base64,/, '');
-        const ocrResponse = await ai.models.generateContent({
-          model: 'gemini-3.8-flash',
-          contents: {
-            parts: [
-              {
-                inlineData: {
-                  mimeType: 'image/jpeg',
-                  data: cleanBase64
-                }
-              },
-              {
-                text: 'Extract all text from this screenshot accurately. Especially look for UPI ID, transaction reference/UTR number, amount transferred, phone numbers, sender bank, and scam messages.'
-              }
-            ]
-          }
-        });
-        const extractedOcr = ocrResponse.text;
-        if (extractedOcr) {
-          processedText = (processedText ? processedText + '\n\n[OCR SCREENSHOT CONTENT]:\n' : '') + extractedOcr;
-        }
-      } catch (ocrErr) {
-        console.warn('Gemini OCR fallback triggered:', ocrErr);
-      }
+    const { input, inputType = 'text', imageBase64, language = 'en', useExternalAI } = req.body ?? {};
+    if (typeof input !== 'string' || !input.trim()) {
+      return res.status(422).json({
+        success: false,
+        error: 'Enter incident text. Screenshot OCR is unavailable; transcribe the relevant details manually.'
+      });
+    }
+    // Never forward screenshot bytes, even for a request that opts into text analysis.
+    if (imageBase64 !== undefined) {
+      return res.status(400).json({
+        success: false,
+        error: 'Image uploads are not supported by this API. Keep the screenshot in your browser and enter text instead.'
+      });
     }
 
-    // Security check: Redact sensitive tokens from working memory
-    const safeText = redactSensitiveTokens(processedText);
+    const incidentId = `GH-${new Date().toISOString().slice(0,10).replace(/-/g,'')}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const safeText = redactSensitiveTokens(input);
+    const optedIn = useExternalAI === true;
+    let externalAiAttempted = false;
+    let externalAiUsed = false;
+    let providerNote = '';
+
+    trace.push({
+      id: 'tr-1',
+      step: '1. Input Processor & Text Parser',
+      toolUsed: 'Server-side Text Sanitizer',
+      status: 'completed',
+      message: inputType === 'screenshot'
+        ? 'Analyzed manually transcribed text only; no image OCR was performed.'
+        : 'Normalized text and applied best-effort credential masking.',
+      durationMs: 45
+    });
 
     // Step 2: Entity Extraction Tool
     const entities = deterministicEntityExtraction(safeText);
@@ -668,27 +665,33 @@ app.post('/api/analyze', async (req: Request, res: Response) => {
     });
 
     // Step 4: Scam Classifier & Reasoner (Hybrid LLM + Deterministic)
-    let classification = determineUrgencyAndScam(safeText, entities);
+    const classification = determineUrgencyAndScam(safeText, entities);
 
-    // If Gemini AI is active and text is rich, refine reasoning using Gemini 3.8 Flash
-    if (ai && safeText.length > 20) {
+    // Both the server operator and the individual request must opt in.
+    if (reasoner && optedIn) {
+      externalAiAttempted = true;
       try {
         const aiPrompt = `You are GoldenHour's Cybersecurity Incident Response Reasoning Agent.
-Analyze this incident report with strict safety and zero hallucination.
+Suggest a category and urgency based only on these derived rule signals. Do not infer missing evidence.
 
-INCIDENT REPORT:
-"${safeText.slice(0, 3000)}"
+DERIVED RULE SIGNALS (no report text, amounts, identifiers, or images):
+${JSON.stringify({
+  category: classification.scamCategory,
+  urgency: classification.urgencyLevel,
+  financialLossDetected: classification.moneyLost,
+  signals: classification.scamSignals,
+  entityCounts: {
+    phones: entities.phoneNumbers.length,
+    paymentIds: entities.upiIds.length,
+    urls: entities.urls.length,
+    transactions: entities.transactionIds.length,
+  },
+})}
 
 Return a valid JSON object matching this schema:
 {
   "scamCategory": "DIGITAL_ARREST" | "UPI_FRAUD" | "PHISHING" | "FAKE_KYC" | "BANK_IMPERSONATION" | "BENIGN_INFORMATIONAL" | "OTHER",
-  "categoryName": "Concise human readable name",
-  "urgencyLevel": "CRITICAL" | "HIGH" | "LOW" | "INFORMATIONAL",
-  "urgencyReasons": ["Reason 1", "Reason 2"],
-  "scamSignals": ["Signal 1", "Signal 2"],
-  "summary": "2-3 sentence objective overview of what occurred without victim-blaming",
-  "moneyLost": boolean,
-  "confidenceScore": number
+  "urgencyLevel": "CRITICAL" | "HIGH" | "LOW" | "INFORMATIONAL"
 }
 
 Urgency Rules:
@@ -697,37 +700,27 @@ Urgency Rules:
 - If suspicious attempt but no payment/credentials -> LOW
 - If legitimate bank notification -> INFORMATIONAL`;
 
-        const aiResponse = await ai.models.generateContent({
-          model: 'gemini-3.8-flash',
-          contents: aiPrompt,
-          config: {
-            responseMimeType: 'application/json'
-          }
-        });
-
-        const parsed = JSON.parse(aiResponse.text || '{}');
-        if (parsed.scamCategory && parsed.urgencyLevel) {
-          classification = {
-            scamCategory: parsed.scamCategory,
-            categoryName: parsed.categoryName || classification.categoryName,
-            urgencyLevel: parsed.urgencyLevel,
-            urgencyReasons: parsed.urgencyReasons || classification.urgencyReasons,
-            scamSignals: parsed.scamSignals || classification.scamSignals,
-            moneyLost: Boolean(parsed.moneyLost || classification.moneyLost),
-            confidenceScore: parsed.confidenceScore || 0.95
-          };
+        const parsed = JSON.parse(await reasoner(aiPrompt));
+        const categories = ['DIGITAL_ARREST', 'UPI_FRAUD', 'PHISHING', 'FAKE_KYC', 'BANK_IMPERSONATION', 'BENIGN_INFORMATIONAL', 'OTHER'];
+        const ranks = ['INFORMATIONAL', 'LOW', 'HIGH', 'CRITICAL'];
+        if (categories.includes(parsed.scamCategory) && ranks.includes(parsed.urgencyLevel)) {
+          // An external model cannot establish new evidence. Its suggestion is
+          // visible only in the trace, never used to rewrite the action plan,
+          // urgency, or official complaint draft.
+          externalAiUsed = true;
+          providerNote = ` Unverified model suggestion: ${parsed.scamCategory} / ${parsed.urgencyLevel}. Local risk rules remain authoritative.`;
         }
       } catch (geminiErr) {
-        console.warn('Gemini reasoning fallback to deterministic engine:', geminiErr);
+        console.warn('External reasoning failed; using deterministic engine.');
       }
     }
 
     trace.push({
       id: 'tr-4',
       step: '4. Scam Classification & Signal Reasoner',
-      toolUsed: ai ? 'Gemini 3.8 Flash Hybrid Reasoner' : 'Deterministic Heuristic Rule Engine',
+      toolUsed: externalAiUsed ? 'Optional Gemini Signal Reasoner' : 'Deterministic Heuristic Rule Engine',
       status: 'completed',
-      message: `Categorized as ${classification.categoryName} with ${classification.scamSignals.length} suspicious signal(s)`,
+      message: `Categorized as ${classification.categoryName} with ${classification.scamSignals.length} suspicious signal(s). ${externalAiUsed ? 'External reasoning on derived signals used.' : externalAiAttempted ? 'External attempt did not yield usable output; local rules used.' : 'No external AI call made.'}${providerNote}`,
       durationMs: 120
     });
 
@@ -801,16 +794,17 @@ Urgency Rules:
       documents: documents
     };
 
-    res.json({
+    res.set('Cache-Control', 'no-store').json({
       success: true,
       incident,
+      processing: { externalAiAttempted, externalAiUsed, screenshotOcr: false },
       executionTimeMs: Date.now() - startTime
     });
   } catch (error: any) {
-    console.error('Error analyzing incident:', error);
+    console.error('Error analyzing incident.');
     res.status(500).json({
       success: false,
-      error: error.message || 'Internal server error while analyzing incident'
+      error: 'Internal server error while analyzing incident'
     });
   }
 });
@@ -845,8 +839,14 @@ app.post('/api/check-identifier', (req: Request, res: Response) => {
   }
 });
 
+return app;
+}
+
 // Vite Middleware for Full-Stack development / Production static serving
 async function startServer() {
+  const app = createApp();
+  const PORT = Number(process.env.PORT || 3000);
+  const HOST = process.env.HOST || '127.0.0.1';
   const isProduction = process.env.NODE_ENV === 'production';
 
   if (!isProduction) {
@@ -877,12 +877,12 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`GoldenHour Emergency Response Server active on http://0.0.0.0:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`GoldenHour Emergency Response Server active on http://${HOST}:${PORT}`);
   });
 }
 
-startServer().catch(err => {
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) startServer().catch(err => {
   console.error('Failed to start server:', err);
   process.exit(1);
 });

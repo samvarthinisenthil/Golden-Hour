@@ -21,9 +21,11 @@ interface IncidentInputProps {
   onAnalyze: (payload: {
     input: string;
     inputType: 'text' | 'screenshot' | 'transaction' | 'transcript' | 'voice';
-    imageBase64?: string;
+    useExternalAI: boolean;
   }) => Promise<void>;
   isLoading: boolean;
+  externalAiAvailable: boolean;
+  analysisError?: string;
   prefillInput?: string;
   prefillType?: 'text' | 'screenshot' | 'transaction' | 'transcript' | 'voice';
 }
@@ -32,6 +34,8 @@ export const IncidentInput: React.FC<IncidentInputProps> = ({
   currentLanguage,
   onAnalyze,
   isLoading,
+  externalAiAvailable,
+  analysisError,
   prefillInput = '',
   prefillType = 'text'
 }) => {
@@ -47,6 +51,7 @@ export const IncidentInput: React.FC<IncidentInputProps> = ({
   );
 
   const [inputText, setInputText] = useState(prefillInput);
+  const [useExternalAI, setUseExternalAI] = useState(false);
   const [selectedImage, setSelectedImage] = useState<string | null>(null);
   const [imageName, setImageName] = useState<string | null>(null);
 
@@ -113,13 +118,14 @@ Bank: ${bank}
 Narrative: ${notes || inputText}`;
     }
 
-    if (!finalInput && !selectedImage) return;
+    if (!finalInput.trim()) return;
 
     onAnalyze({
       input: finalInput,
       inputType: activeTab === 'screenshot' ? 'screenshot' : activeTab === 'transaction' ? 'transaction' : activeTab === 'transcript' ? 'transcript' : 'text',
-      imageBase64: selectedImage || undefined
+      useExternalAI: externalAiAvailable && useExternalAI
     });
+    setUseExternalAI(false);
   };
 
   return (
@@ -140,7 +146,7 @@ Narrative: ${notes || inputText}`;
 
         <div className="flex items-center gap-1.5 text-[11px] font-mono text-emerald-400 bg-emerald-950/40 border border-emerald-500/30 px-2.5 py-1 rounded">
           <ShieldCheck className="w-3.5 h-3.5" />
-          <span>ZERO-SECRET STORAGE • CLIENT ENCRYPTION</span>
+          <span>SERVER-LOCAL RULES BY DEFAULT</span>
         </div>
       </div>
 
@@ -195,7 +201,7 @@ Narrative: ${notes || inputText}`;
           }`}
         >
           <ImageIcon className="w-3.5 h-3.5" />
-          <span>[ Upload Screenshot ]</span>
+          <span>[ Screenshot Preview ]</span>
         </button>
 
         <button
@@ -319,10 +325,10 @@ Narrative: ${notes || inputText}`;
               />
               <UploadCloud className="w-8 h-8 text-emerald-400 mx-auto mb-2" />
               <p className="text-xs md:text-sm font-mono text-slate-300">
-                Upload screenshot of debit SMS, UPI transaction receipt, or WhatsApp chat
+                Preview a screenshot in your browser (optional)
               </p>
               <p className="text-[11px] text-slate-500 mt-1 font-mono">
-                Multimodal OCR tool will automatically parse phone numbers, UPI IDs, and transaction references
+                No OCR available. The image stays in your browser; transcribe relevant details below.
               </p>
               {imageName && (
                 <div className="mt-3 inline-block bg-emerald-950/80 border border-emerald-500/50 text-emerald-300 text-xs px-3 py-1 rounded font-mono">
@@ -335,8 +341,8 @@ Narrative: ${notes || inputText}`;
               <div className="flex items-center gap-3 bg-[#070c17] p-2.5 rounded border border-slate-800">
                 <img src={selectedImage} alt="Uploaded screenshot preview" className="w-14 h-14 object-cover rounded border border-slate-700" />
                 <div className="text-xs text-slate-400 font-mono">
-                  <p className="font-semibold text-slate-200">Screenshot Ready for Multimodal Vision OCR</p>
-                  <p>GoldenHour will extract transaction metadata directly.</p>
+                  <p className="font-semibold text-slate-200">Screenshot preview only</p>
+                  <p>The image is not included in the analysis request.</p>
                 </div>
               </div>
             )}
@@ -345,7 +351,7 @@ Narrative: ${notes || inputText}`;
               rows={2}
               value={inputText}
               onChange={(e) => handleTextChange(e.target.value)}
-              placeholder="Optional: Add any extra context about this screenshot..."
+              placeholder="Required: Type or paste relevant screenshot text. Omit passwords and other secrets."
               className="w-full bg-[#02050c] border border-slate-800 rounded p-2.5 text-xs text-slate-200 font-mono focus:outline-none focus:border-emerald-500"
             />
           </div>
@@ -411,6 +417,19 @@ Narrative: ${notes || inputText}`;
           </div>
         )}
 
+        <div className="mb-4 rounded border border-slate-800 p-3 text-xs text-slate-300 space-y-2">
+          <p>Default: incident text is processed by this GoldenHour server, not an external AI provider.</p>
+          {externalAiAvailable ? (
+            <label className="flex items-start gap-2">
+              <input type="checkbox" checked={useExternalAI} disabled={isLoading}
+                onChange={e => setUseExternalAI(e.target.checked)} className="mt-0.5" />
+              <span>For this request only, allow Gemini to analyze derived rule signals and entity counts.
+                Your report text, screenshots, identifiers and amounts are not included. Use synthetic examples.</span>
+            </label>
+          ) : <p className="text-slate-400">External AI is disabled or unavailable on this server.</p>}
+          {analysisError && <p role="alert" className="text-red-300">{analysisError}</p>}
+        </div>
+
         {/* Submit Button */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
           <span className="text-[11px] font-mono text-slate-500">
@@ -419,7 +438,7 @@ Narrative: ${notes || inputText}`;
 
           <button
             type="submit"
-            disabled={isLoading || (!inputText && !selectedImage && !amount && !phoneInput)}
+            disabled={isLoading || (activeTab === 'screenshot' ? !inputText.trim() : (!inputText.trim() && !amount && !phoneInput && !notes && !upiId && !txnId && !urlInput))}
             className="flex items-center gap-2 bg-emerald-600 hover:bg-emerald-500 active:scale-95 disabled:bg-slate-900 disabled:text-slate-600 text-white font-mono font-bold px-5 py-2.5 rounded-lg transition shadow-[0_0_20px_rgba(16,185,129,0.3)] text-xs tracking-wider"
           >
             {isLoading ? (

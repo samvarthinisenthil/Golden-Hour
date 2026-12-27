@@ -73,7 +73,7 @@ export const AgentTraceView: React.FC<AgentTraceViewProps> = ({
               </span>
             </div>
             <p className="text-[11px] text-slate-500">
-              Deterministic Rules + Hybrid Gemini 3.8 Flash • {executionTimeMs ? `${executionTimeMs}ms execution time` : 'Orchestrated in real-time'}
+              {trace.find(item => item.id === 'tr-4')?.toolUsed || 'Rule-based analysis'} • {executionTimeMs ? `${executionTimeMs}ms execution time` : 'Orchestrated in real-time'}
             </p>
           </div>
         </div>
